@@ -27,6 +27,7 @@ const RECORD_DIRECTORY: u16 = 0x0;
 const RECORD_EXTRA_METADATA: u16 = 0x101;
 const RECORD_PREVIEW: u16 = 0x200;
 const RECORD_IMU: u16 = 0x300;
+const RECORD_TIME_MAP: u16 = 0x8000;
 const RECORD_EXPOSURE_LENS1: u16 = 0xc00;
 const RECORD_EXPOSURE: u16 = 0x400;
 const RECORD_FRAME_TIMES: u16 = 0x600;
@@ -126,11 +127,20 @@ pub(crate) struct PreviewLocation {
     pub offset: u64,
 }
 
+/// X4 v3 parameters in the same coefficient order as the v6 projection.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct X4 {
+    pub calibration: Option<[[f64; V6_LENS_VALUES]; 2]>,
+    pub detection: Option<u64>,
+    pub track_order: Option<u64>,
+}
+
 /// The data in a trailer that the stitcher needs.
 #[derive(Debug, Clone)]
 pub struct Trailer {
     /// The calibration: count, two sets of [radius cx cy rx ry rz], calibration width, calibration height, lens word.
     pub offset: [f64; 16],
+    pub(crate) x4: Option<X4>,
     /// The v6 calibration (ExtraMetadata field 111 `offset_v6`), if the file has one. Insta360 uses it before the
     /// older calibrations. For each lens: xi fx fy cx cy rx ry rz tx ty tz d0..d12 width height lens-type.
     pub offset_v6: Option<[[f64; V6_LENS_VALUES]; 2]>,
@@ -152,7 +162,7 @@ pub struct Trailer {
     pub mctf_process_type: Option<MctfProcessType>,
     /// The time on the camera clock when the camera made the file, as `YYYYMMDDhhmmss` digits.
     pub local_time: Option<String>,
-    /// The time when the camera exposed the first frame, on the IMU clock (µs).
+    /// The first frame on the IMU clock (µs), including the start offset of an X4 cut.
     pub first_frame_us: Option<f64>,
     /// The full-scale range of the accelerometer (g).
     pub acc_range: f64,
@@ -272,10 +282,22 @@ impl Trailer {
         self.sub_media_type == Some(SubMediaType::VideoTimeShift)
     }
 
+    /// The exact model name in field 2. X4 Air has different optics.
+    pub fn is_x4(&self) -> bool {
+        self.x4.is_some()
+    }
+
+    pub(crate) fn mei_calibration(&self) -> Option<&[[f64; V6_LENS_VALUES]; 2]> {
+        match &self.x4 {
+            Some(x4) => x4.calibration.as_ref(),
+            None => self.offset_v6.as_ref(),
+        }
+    }
+
     /// Gives the rotation angles (rx, ry, rz, degrees) of lens `lens` (0 or 1) in the calibration that Insta360
-    /// uses (`RenderModelType::GetOffsetInUsed`): v6 if the file has it, else the first calibration.
+    /// uses: v3 for X4, otherwise v6 if available or the first calibration.
     pub fn lens_angles(&self, lens: usize) -> [f64; 3] {
-        match &self.offset_v6 {
+        match self.mei_calibration() {
             Some(v6) => [v6[lens][5], v6[lens][6], v6[lens][7]],
             None => {
                 let o = &self.offset[1 + 6 * lens..];
@@ -339,14 +361,38 @@ pub fn read_trailer<R: Read + Seek>(reader: &mut R) -> Result<Trailer> {
     let metadata = read_at(reader, metadata_at, metadata_len as usize)?;
     let mut trailer = parse_metadata(&metadata)?;
 
+    trailer.exposures = read_exposures(reader, records.get(&RECORD_EXPOSURE))?;
+    let mut cut_start = None;
+    if trailer.is_x4() {
+        if let Some(&(at, len)) = records.get(&RECORD_TIME_MAP) {
+            if len > MAX_EXPOSURE_BYTES {
+                return unsupported("X4 time map is too large");
+            }
+            let map = read_at(reader, at, len as usize)?;
+            cut_start = Some(x4_trim_start(&map, &trailer)?);
+            trailer.first_frame_us = cut_start;
+        }
+    }
+
     if let Some(&(imu_at, imu_len)) = records.get(&RECORD_IMU) {
-        trailer.imu = read_imu_window(reader, imu_at, imu_len, trailer.first_frame_us)?;
+        // A cut may start many minutes into the IMU stream. Leave the full stream
+        // intact for read_imu, but centre the bounded preview window on the cut.
+        let skip = if let Some(first) = cut_start {
+            imu_prefix(reader, imu_at, imu_len, first - 10e6)?
+        } else {
+            0
+        };
+        trailer.imu = read_imu_window(
+            reader,
+            imu_at + skip,
+            imu_len - skip,
+            trailer.first_frame_us,
+        )?;
         trailer.imu_location = Some((imu_at, imu_len));
     } else {
         trailer.attitude = read_attitude(reader, records.get(&RECORD_ATTITUDE))?;
     }
 
-    trailer.exposures = read_exposures(reader, records.get(&RECORD_EXPOSURE))?;
     trailer.exposures_lens1 = read_exposures(reader, records.get(&RECORD_EXPOSURE_LENS1))?;
     trailer.frame_times = read_frame_times(reader, records.get(&RECORD_FRAME_TIMES))?;
     trailer.flicker = read_flicker(reader, records.get(&RECORD_FLICKER))?;
@@ -863,6 +909,71 @@ fn read_attitude<R: Read + Seek>(
     Ok((samples.len() >= 2).then_some(samples))
 }
 
+/// X4 trims can keep the entire original sensor timeline. Record 0x8000 has
+/// a 56-byte header and pairs of clip/original presentation times in ms. A
+/// constant delta is a plain cut. Speed ramps require a different time model.
+fn x4_trim_start(map: &[u8], trailer: &Trailer) -> Result<f64> {
+    if map.len() < 72
+        || u32_at(map, 0) != 32
+        || u32_at(map, 4) != 1
+        || u32_at(map, 8) as usize != map.len() - 56
+        || u64::from(u32_at(map, 12)) * 16 != (map.len() - 56) as u64
+    {
+        return unsupported("invalid X4 time map");
+    }
+    let ms = |at: usize| f64::from_le_bytes(map[at..at + 8].try_into().unwrap());
+    let offset = ms(64);
+    let mut previous = -1.0;
+    for i in (56..map.len()).step_by(16) {
+        let (clip, source) = (ms(i), ms(i + 8));
+        if !clip.is_finite()
+            || !source.is_finite()
+            || clip <= previous
+            || (source - clip - offset).abs() > 0.001
+        {
+            return unsupported("X4 time map must describe a simple cut");
+        }
+        previous = clip;
+    }
+    let (Some(first), Some(table)) = (trailer.first_frame_us, trailer.exposures.as_deref()) else {
+        return unsupported("X4 cut needs its original exposure times");
+    };
+    let target = first + offset * 1000.0;
+    // The nominal frame period and the sensor clock drift slightly apart.
+    let start = table.iter().enumerate().min_by(|(_, a), (_, b)| {
+        (a.timestamp_us - target)
+            .abs()
+            .total_cmp(&(b.timestamp_us - target).abs())
+    });
+    let count = u32_at(map, 12) as usize;
+    match start {
+        Some((i, exposure))
+            if offset >= 0.0
+                && i + count <= table.len()
+                && (exposure.timestamp_us - target).abs() < 5000.0 =>
+        {
+            Ok(exposure.timestamp_us)
+        }
+        _ => unsupported("X4 cut is outside the exposure timeline"),
+    }
+}
+
+/// Byte offset of the first raw sample at or after the requested time.
+fn imu_prefix<R: Read + Seek>(reader: &mut R, at: u64, len: u64, start: f64) -> Result<u64> {
+    let stride = IMU_SAMPLE_BYTES as u64;
+    let (mut lo, mut hi) = (0, len / stride);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let bytes = read_at(reader, at + mid * stride, 8)?;
+        if (u64::from_le_bytes(bytes.try_into().unwrap()) as f64) < start {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo * stride)
+}
+
 fn read_imu_window<R: Read + Seek>(
     reader: &mut R,
     at: u64,
@@ -904,6 +1015,7 @@ fn parse_metadata(metadata: &[u8]) -> Result<Trailer> {
     let mut trailer = Trailer {
         offset: [0.0; 16],
         offset_v6: None,
+        x4: None,
         window_crop: None,
         offset_state: OffsetState::Common,
         sub_media_type: None,
@@ -930,8 +1042,15 @@ fn parse_metadata(metadata: &[u8]) -> Result<Trailer> {
         imu_location: None,
     };
     let mut offset: Option<Vec<f64>> = None;
+    let mut is_x4 = false;
+    let mut x4 = X4::default();
+    let mut v3 = None;
     for field in ProtobufFields::new(metadata) {
         match field? {
+            (2, Value::Bytes(bytes)) => is_x4 = bytes == b"Insta360 X4",
+            (54, Value::Bytes(bytes)) => v3 = Some(bytes),
+            (80, Value::Varint(value)) => x4.track_order = Some(value),
+            (104, Value::Varint(value)) => x4.detection = Some(value),
             (5, Value::Bytes(bytes)) if offset.is_none() => {
                 offset = Some(
                     String::from_utf8_lossy(bytes)
@@ -995,6 +1114,10 @@ fn parse_metadata(metadata: &[u8]) -> Result<Trailer> {
             _ => {}
         }
     }
+    if is_x4 {
+        x4.calibration = v3.and_then(parse_x4_v3);
+        trailer.x4 = Some(x4);
+    }
     match offset {
         Some(values) if values.len() == 16 && values.iter().all(|v| v.is_finite()) => {
             trailer.offset.copy_from_slice(&values);
@@ -1002,6 +1125,44 @@ fn parse_metadata(metadata: &[u8]) -> Result<Trailer> {
         }
         _ => unsupported("no ExtraMetadata calibration offset"),
     }
+}
+
+/// Field 54: lens count, two 19-number blocks, version word. Keep the centres on the
+/// full sensor canvas. The common crop transform in LensModel maps them to the video.
+fn parse_x4_v3(bytes: &[u8]) -> Option<[[f64; V6_LENS_VALUES]; 2]> {
+    let mut tokens = std::str::from_utf8(bytes).ok()?.split('_');
+    if tokens.next()? != "2" {
+        return None;
+    }
+    let mut lenses = [[0.0; V6_LENS_VALUES]; 2];
+    for (index, lens) in lenses.iter_mut().enumerate() {
+        let mut v = [0.0_f64; 19];
+        for value in &mut v {
+            *value = tokens.next()?.parse().ok()?;
+            if !value.is_finite() {
+                return None;
+            }
+        }
+        let cx = v[3] - index as f64 * 8000.0;
+        if v[16..] != [16000.0, 6000.0, 71.0]
+            || v[0] <= 0.5
+            || v[1] <= 0.0
+            || v[2] <= 0.0
+            || !(0.0..8000.0).contains(&cx)
+            || !(0.0..6000.0).contains(&v[4])
+        {
+            return None;
+        }
+        // xi, fx, fy, centre, angles, translation, k1..k3. Higher radial,
+        // higher tangential and thin-prism coefficients stay zero.
+        lens[..14].copy_from_slice(&v[..14]);
+        // v3 stores OpenCV p1, p2. Mei::distort takes the x-square term first.
+        lens[16] = v[15];
+        lens[17] = v[14];
+        lens[24..].copy_from_slice(&v[16..]);
+    }
+    let word = tokens.next()?.parse::<u32>().ok()?;
+    (word >> 16 == 3 && tokens.next().is_none()).then_some(lenses)
 }
 
 /// Reads the v6 calibration: `2`, the values of the two lenses, and a version word (version = word >> 16).

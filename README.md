@@ -1,5 +1,7 @@
 # insta360-stitch
 
+**X4 source build** · [Build, convert and verify an X4 video](docs/x4.md). The X4 support in this copy is experimental. The Studio comparisons below cover the X5.
+
 This library stitches Insta360 dual-fisheye photos (`.insp`) and videos (`.insv`) into
 equirectangular panoramas. The result is very near to the result from Insta360 Studio, but you do
 not need Insta360 Studio. All the necessary data comes from the file: the factory lens
@@ -76,7 +78,7 @@ iOS library has no GPU path.
 ## Supported cameras
 
 The library supports the **Insta360 X5** without a lens guard and with the premium guard, in all
-its photo and video modes. For all other cameras and accessories, it gives an "unsupported" error.
+its photo and video modes. This build also accepts [X4 dual-track 360° video](docs/x4.md) with v3 calibration.
 The [validated camera matrix](https://github.com/rgryta/insta360-stitch/blob/main/docs/cameras.md)
 gives the tested modes and the measured difference to Insta360 Studio.
 

@@ -132,6 +132,10 @@ enum Commands {
 
 #[derive(clap::Args)]
 struct VideoOptions {
+    /// Override auto-detection or the recorded lens guard on an Insta360 X4.
+    /// Guard correction is approximate. Defaults to the setting in the file.
+    #[arg(long, value_enum)]
+    x4_guard: Option<X4Guard>,
     /// The output width in pixels, a multiple of 4 from 16 to 16384. The default is two times the width of one
     /// lens stream
     #[arg(long, value_parser = parse_width)]
@@ -270,6 +274,13 @@ impl From<GpuArg> for GpuMode {
             GpuArg::Off => GpuMode::Off,
         }
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum X4Guard {
+    None,
+    Standard,
+    Premium,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1844,7 +1855,29 @@ fn video(
         .map(seam_model::open)
         .transpose()?;
     let mut reader = BufReader::new(File::open(input)?);
-    let trailer = read_trailer(&mut reader)?;
+    let mut trailer = read_trailer(&mut reader)?;
+    if let Some(guard) = options.x4_guard {
+        use insta360_stitch::OffsetState;
+        if !trailer.is_x4()
+            || !matches!(
+                trailer.offset_state,
+                OffsetState::Common
+                    | OffsetState::ProtectA
+                    | OffsetState::ProtectS
+                    | OffsetState::ProtectAuto
+            )
+        {
+            return Err("--x4-guard requires an X4 recording without a special accessory".into());
+        }
+        trailer.offset_state = match guard {
+            X4Guard::None => OffsetState::Common,
+            X4Guard::Standard => OffsetState::ProtectA,
+            X4Guard::Premium => OffsetState::ProtectS,
+        };
+    }
+    if trailer.is_x4() {
+        eprintln!("insta360-stitch: experimental X4 stitch. Check the seam and use --x4-guard if the recorded guard setting is wrong.");
+    }
     let mut probe = probe(&options.ffprobe, input)?;
     // From here, `probe.frame_count` is the number of output frames. The camera data has one entry for each file frame.
     let file_frames = probe.frame_count;
@@ -2865,6 +2898,7 @@ mod tests {
             hwaccel: None,
             decoder_threads: 2,
             decoder_args: Vec::new(),
+            x4_guard: None,
             no_rolling_shutter: false,
             no_seam_flow: false,
             seam_model: None,
@@ -3563,6 +3597,21 @@ mod tests {
         assert_eq!(auto.len(), off.len());
         // The GPU can be 1 level off on a few bytes; the JPEG encode can make that 2 or 3.
         assert!(auto.iter().zip(&off).all(|(a, b)| a.abs_diff(*b) <= 8));
+    }
+
+    #[test]
+    fn x4_guard_is_an_optional_video_override() {
+        for guard in ["none", "standard", "premium"] {
+            let args = ["insta360-stitch", "video", "a", "b", "--x4-guard", guard];
+            let Commands::Video { options, .. } = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected video");
+            };
+            assert!(options.x4_guard.is_some());
+        }
+        assert!(
+            Cli::try_parse_from(["insta360-stitch", "video", "a", "b", "--x4-guard", "dive"])
+                .is_err()
+        );
     }
 
     #[test]
