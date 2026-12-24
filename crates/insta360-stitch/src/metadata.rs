@@ -93,8 +93,8 @@ metadata_enum! {
 }
 
 metadata_enum! {
-    /// The lens guard or accessory (ExtraMetadata field 68 `offset_states`, `OffsetState`). The library stitches
-    /// only [`OffsetState::Common`] and [`OffsetState::ProtectS`].
+    /// The lens guard or accessory (ExtraMetadata field 68 `offset_states`, `OffsetState`). Supported states
+    /// depend on the camera. See docs/x4.md for X4 guard detection.
     OffsetState {
         /// No guard or accessory.
         Common = 0 "Common",

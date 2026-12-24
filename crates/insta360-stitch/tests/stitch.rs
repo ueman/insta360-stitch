@@ -1204,7 +1204,7 @@ fn gives_the_unsupported_reasons_in_order_level_lens_type_lens_guard_calibration
         parse_trailer(&trailer(&records)).unwrap()
     };
     let level = "no IMU record in trailer";
-    let lens_type = "unsupported lens type 114 (only the Insta360 X5 is supported)";
+    let lens_type = "unsupported lens type 114";
     let guard = "unsupported lens guard or accessory (offset state 4, ProtectA)";
     let calibration = "invalid lens calibration";
     let bad_type = OFFSET.replace("_1137", "_1138");

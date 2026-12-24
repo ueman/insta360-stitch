@@ -807,6 +807,7 @@ mod attitude_tests {
         Trailer {
             offset: [0.0; 16],
             offset_v6: None,
+            x4: None,
             window_crop: None,
             offset_state: crate::OffsetState::Common,
             sub_media_type: Some(crate::SubMediaType::VideoTimelapse),
@@ -867,6 +868,7 @@ mod attitude_tests {
         let trailer = Trailer {
             offset: [0.0; 16],
             offset_v6: None,
+            x4: None,
             window_crop: None,
             offset_state: crate::OffsetState::Common,
             sub_media_type: Some(crate::SubMediaType::VideoTimelapse),

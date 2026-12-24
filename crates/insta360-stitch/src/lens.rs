@@ -2,10 +2,10 @@
 //!
 //! The calibration comes from the file. As Insta360 (`RenderModelType::GetOffsetInUsed`), the model uses the v6
 //! calibration if the file has it: a unified (MEI) projection with 13 distortion terms for each lens.
-//! Without v6, it uses the first calibration: the radius, center and rotation of each lens, and a fourth-degree
+//! For the X5 without v6, it uses the first calibration: the radius, center and rotation of each lens, and a fourth-degree
 //! polynomial for each lens type that changes the angle to a radius.
 //! At the seam, a linear ramp of 6 degrees blends the two lenses. The ramp is wider near the nadir.
-//! We compared all constants with exports from Insta360 Studio.
+//! The X4 uses its v3 MEI calibration and the shared blend. See docs/x4.md.
 
 use crate::blend::{template_weight_camera, Blend};
 use crate::error::{unsupported, Result};
@@ -48,11 +48,11 @@ pub struct Lens {
     pub cy: f64,
     /// The radius at `half_fov` for the polynomial. Not used with `mei`.
     pub radius: f64,
-    /// The v6 projection. `None`: the polynomial of the lens type.
+    /// The MEI projection (X4 v3 or X5 v6). `None`: the polynomial of the lens type.
     pub mei: Option<Mei>,
 }
 
-/// The v6 projection of one lens, scaled to the lens crop. For a lens ray P (the axis is +z):
+/// The MEI projection of one lens, scaled to the lens crop. For a lens ray P (the axis is +z):
 /// x = X / (Z + xi |P|), y = Y / (Z + xi |P|), and u = cx + fx xd, v = cy + fy yd, with (xd, yd) from
 /// [`Mei::distort`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -138,6 +138,24 @@ impl RowMaps {
     }
 }
 
+/// Approximate change in image radius at the seam (see docs/x4.md).
+/// Auto-detection code AS does not distinguish the two guards.
+fn x4_scale(trailer: &Trailer) -> Result<f64> {
+    let Some(x4) = &trailer.x4 else {
+        return unsupported("missing X4 metadata");
+    };
+    match (trailer.offset_state, x4.detection) {
+        (OffsetState::Common, _) | (OffsetState::ProtectAuto, Some(3)) => Ok(1.0),
+        (OffsetState::ProtectA, _) | (OffsetState::ProtectAuto, Some(1)) => Ok(1.014),
+        (OffsetState::ProtectS, _) | (OffsetState::ProtectAuto, Some(2)) => Ok(1.016),
+        (OffsetState::ProtectAuto, Some(4)) => Ok(1.015),
+        (OffsetState::ProtectAuto, _) => {
+            unsupported("unknown X4 guard detection; specify --x4-guard")
+        }
+        _ => unsupported("unsupported X4 lens accessory"),
+    }
+}
+
 impl LensModel {
     /// Refuses the cameras, lens guards and calibrations that `new` cannot stitch, in the same order, but does not
     /// make the blend masks. It gives the lens coefficients, the half field of view and the checked calibration
@@ -145,11 +163,27 @@ impl LensModel {
     pub(crate) fn check(trailer: &Trailer) -> Result<([f64; 5], f64, [f64; 3])> {
         let o = &trailer.offset;
         let lens_word = o[15] as u32;
+        if let Some(x4) = &trailer.x4 {
+            if o[0] != 2.0 || o[15] != 1095.0 || x4.calibration.is_none() {
+                return unsupported("X4 needs a valid two-lens v3 calibration (lens type 71)");
+            }
+            if x4.track_order != Some(1) {
+                return unsupported("unsupported X4 lens track order");
+            }
+            match trailer.window_crop {
+                Some([8000.0, 6000.0, w, h, x, y])
+                    if w == h
+                        && w <= 6000.0
+                        && x.abs() <= (8000.0 - w) / 2.0
+                        && y.abs() <= (6000.0 - h) / 2.0 => {}
+                _ => return unsupported("X4 needs a square video crop on the 8000x6000 sensor"),
+            }
+            x4_scale(trailer)?;
+            // This path always uses MEI. No polynomial or legacy radius is used.
+            return Ok(([0.0; 5], MEI_MAX_ANGLE_DEG, [o[1], o[7], o[13]]));
+        }
         let Some(coefficients) = lens_coefficients(lens_word & 0xff) else {
-            return unsupported(format!(
-                "unsupported lens type {} (only the Insta360 X5 is supported)",
-                lens_word & 0xff
-            ));
+            return unsupported(format!("unsupported lens type {}", lens_word & 0xff));
         };
         let Some(half_fov) = half_fov(trailer.offset_state) else {
             return unsupported(format!(
@@ -169,7 +203,11 @@ impl LensModel {
     /// It refuses cameras, lens guards and calibrations that it cannot stitch.
     pub fn new(trailer: &Trailer, lens_size: usize, level: Mat3) -> Result<Self> {
         // Studio converts only the v6 calibration to the lens-guard design (lens type 115).
-        let guard = trailer.offset_v6.is_some() && trailer.offset_state == OffsetState::ProtectS;
+        let guard = if trailer.is_x4() {
+            x4_scale(trailer)? > 1.0
+        } else {
+            trailer.offset_v6.is_some() && trailer.offset_state == OffsetState::ProtectS
+        };
         Ok(Self::without_blend(trailer, lens_size, level)?.with_blend(lens_size as f64, guard))
     }
 
@@ -190,20 +228,25 @@ impl LensModel {
             };
             mul(&mul(&lens, &p), &level)
         };
-        if let Some(v6) = &trailer.offset_v6 {
+        if let Some(calibration) = trailer.mei_calibration() {
+            let scale = if trailer.is_x4() {
+                x4_scale(trailer)?
+            } else {
+                1.0
+            };
             let lenses = std::array::from_fn(|l| {
-                let c = &v6[l];
+                let c = &calibration[l];
                 // The calibration frame has the two lenses side by side.
                 let (mut width, mut height) = (c[24] / 2.0, c[25]);
                 let (mut cx, mut cy) = (if l == 1 { c[3] - width } else { c[3] }, c[4]);
                 let mut mei = Mei {
                     xi: c[0],
-                    fx: c[1],
-                    fy: c[2],
+                    fx: c[1] * scale,
+                    fy: c[2] * scale,
                     distortion: std::array::from_fn(|k| c[11 + k]),
                     calibration_size: width,
                 };
-                if trailer.offset_state == OffsetState::ProtectS {
+                if !trailer.is_x4() && trailer.offset_state == OffsetState::ProtectS {
                     let poly = |t: f64| {
                         coefficients[0]
                             + t * (coefficients[1]
